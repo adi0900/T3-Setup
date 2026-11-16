@@ -32,6 +32,7 @@ CC_SERVICE = "Claude Code-credentials"
 USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
 DEFAULT_MODEL = "claude-opus-5-5"
 
+HARD_AT = float(os.environ.get("CSWITCH_HARD_AT", 92))          # move a thread even with a running job past this (96 was too late: T3's usage reading lags)
 SWITCH_AT = float(os.environ.get("CSWITCH_AT", 90))              # 5h used % that triggers a move (10% left)
 TARGET_MAX_5H = float(os.environ.get("CSWITCH_TARGET_MAX", 75))  # only move to an account below this
 WEEKLY_MAX = float(os.environ.get("CSWITCH_WEEKLY_MAX", 95))     # weekly >= this counts as exhausted
@@ -324,8 +325,10 @@ def threads_with_jobs():
         pid, pgid, ppid, cmd = parts
         if "--output-format stream-json" in cmd or " t3-claude " in cmd or "codex app-server" in cmd:
             continue                         # the session process itself, not a job
-        if ".app/Contents/MacOS/" in cmd.split(" ")[0] and ppid == "1" and pid == pgid:
-            continue                         # GUI app opened with `open`, independent of the session
+        if ppid == "1" and pid == pgid:
+            continue                         # detached (own process group, parent launchd): survives a session stop
+        if "blender_mcp" in cmd or "blender-mcp" in cmd or "mcp-server" in cmd:
+            continue                         # idle MCP servers restart on demand; never a reason to strand a thread
         tid = cmd.split("T3CODE_THREAD_ID=", 1)[1].split()[0]
         busy.setdefault(tid, []).append(os.path.basename(cmd.split(" ")[0]))
     return busy
@@ -345,6 +348,12 @@ def move_threads(st, full_names, target):
             if th.get("status") in BUSY:
                 waiting += 1
                 continue
+            src_name = name_for_instance(st, th.get("providerInstanceId"))
+            src_used = ((st["accounts"].get(src_name) or {}).get("last") or {}).get("five_hour") or 0
+            if th["threadId"] in jobs and src_used >= HARD_AT:
+                # the account is about to hit its wall: a dead thread is worse than a restarted (resumable) job
+                log(f"  moving '{th.get('title')}' despite its job ({src_name} 5h {src_used:.0f}% >= {HARD_AT:.0f}%)")
+                jobs.pop(th["threadId"], None)
             if th["threadId"] in jobs:
                 waiting += 1
                 if th["threadId"] not in held:

@@ -58,6 +58,7 @@ When you see **Done 🎉**, you're finished. Close Terminal.
 - **While T3 is open**, the tool checks every 2 minutes. It uses almost no battery or memory, and nothing runs while T3 is closed.
 - When the account in use reaches **90% of its 5-hour limit** (or 95% of its weekly limit), new and open chats move to the account with the most room.
 - When an account's limit resets, it's used again automatically.
+- A chat that is still running something in the background (a render, a build) waits on its account so the job isn't killed. Once that account passes **92%**, the chat is moved anyway, because a stuck chat is worse than a restarted job. Idle helper servers (such as a Blender MCP server) never hold a chat back.
 - It runs quietly with no pop-ups. You only get a notification if **every** account is full, or once a month when the T3 approval needs a click (Terminal: `cswitch connect`).
 
 > **Note:** if a chat is in the middle of answering at the exact moment an account runs out, that one answer stops. The chat is moved to the other account within 2 minutes, and you send your message again.
