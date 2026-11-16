@@ -308,11 +308,36 @@ class T3Mcp:
         return out
 
 
+def threads_with_jobs():
+    """Thread IDs that still own a running process (render, build, server...).
+    T3 tags every process a thread starts with T3CODE_THREAD_ID; moving such a thread
+    makes T3 stop its old Claude session, which kills those jobs. Apps opened via LaunchServices (own process group, parent
+    launchd) survive a session stop, so they don't count."""
+    out = subprocess.run(["ps", "-axEww", "-o", "pid=,pgid=,ppid=,command="], capture_output=True, text=True).stdout
+    busy = {}
+    for line in out.splitlines():
+        if "T3CODE_THREAD_ID=" not in line:
+            continue
+        parts = line.split(None, 3)
+        if len(parts) < 4:
+            continue
+        pid, pgid, ppid, cmd = parts
+        if "--output-format stream-json" in cmd or " t3-claude " in cmd or "codex app-server" in cmd:
+            continue                         # the session process itself, not a job
+        if ".app/Contents/MacOS/" in cmd.split(" ")[0] and ppid == "1" and pid == pgid:
+            continue                         # GUI app opened with `open`, independent of the session
+        tid = cmd.split("T3CODE_THREAD_ID=", 1)[1].split()[0]
+        busy.setdefault(tid, []).append(os.path.basename(cmd.split(" ")[0]))
+    return busy
+
+
 def move_threads(st, full_names, target):
     """Point every idle/failed thread on a full account at `target`. Busy ones are moved next tick."""
     src = {i for n in full_names for i in st["accounts"][n].get("t3_instances", [])}
     dst = st["accounts"][target]["t3_instances"][0]
     moved, waiting, failed = [], 0, []
+    jobs = threads_with_jobs()
+    held = st.setdefault("held_for_jobs", {})
     with T3Mcp() as t3:
         for th in t3.threads():
             if th.get("providerInstanceId") not in src:
@@ -320,6 +345,14 @@ def move_threads(st, full_names, target):
             if th.get("status") in BUSY:
                 waiting += 1
                 continue
+            if th["threadId"] in jobs:
+                waiting += 1
+                if th["threadId"] not in held:
+                    what = ", ".join(sorted(set(jobs[th["threadId"]])))[:60]
+                    log(f"  holding '{th.get('title')}' on its account: background job still running ({what})")
+                    held[th["threadId"]] = time.time()
+                continue
+            held.pop(th["threadId"], None)
             try:
                 t3.call("t3_thread_configure", {"threadId": th["threadId"], "modelSelection": {
                     "instanceId": dst, "model": th.get("model") or DEFAULT_MODEL}})
