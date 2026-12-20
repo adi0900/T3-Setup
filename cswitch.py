@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""cswitch: automatic Claude account rotation for T3 Code (macOS).
+"""cswitch: automatic Claude account rotation for T3 Code (macOS + Windows).
 
-Each Claude account keeps its own login (own CLAUDE_CONFIG_DIR + keychain item) and its own
+Each Claude account keeps its own login (own CLAUDE_CONFIG_DIR + credentials) and its own
 T3 provider ("Claude 1", "Claude 2", ...). While T3 is open, cswitch checks usage every 2 minutes.
 When the account in use passes 90% of its 5-hour limit (or 95% weekly), new threads AND open
 threads move to the account with the most room. When a limit resets, that account rejoins.
 
 Commands
   init                   register the Claude account you're already logged in to as Claude 1
-  login <name> [email]   add another Claude account (opens a private browser window)
+  login <name> [email]   add another Claude account (opens a private browser window on macOS)
   connect                let cswitch move open T3 threads (approve once in T3; lasts 30 days)
   status                 usage of every account
   auto                   run one check now
@@ -18,13 +18,23 @@ Commands
   uninstall              stop and remove cswitch (your logins and threads are untouched)
 
 Settings (environment variables): CSWITCH_AT=90  CSWITCH_TARGET_MAX=75  CSWITCH_WEEKLY_MAX=95  CSWITCH_EVERY=120
+
+Credentials are read-only: on macOS from the Keychain ("Claude Code-credentials"), on Windows
+from Claude Code's own .credentials.json inside each account's config directory. Nothing is
+copied or sent anywhere.
 """
 import json, os, subprocess, sys, time, urllib.request, urllib.error
 from datetime import datetime, timezone
 from pathlib import Path
 
 HOME = Path.home()
-APP = HOME / "Library/Application Support/ClaudeSwitch"
+IS_WIN = os.name == "nt"
+IS_MAC = sys.platform == "darwin"
+
+if IS_WIN:
+    APP = Path(os.environ.get("APPDATA", HOME / "AppData/Roaming")) / "ClaudeSwitch"
+else:
+    APP = HOME / "Library/Application Support/ClaudeSwitch"
 STATE = APP / "state.json"          # account registry + last numbers, no tokens
 LOG = APP / "switch.log"
 T3_SETTINGS = HOME / ".t3/userdata/settings.json"
@@ -32,13 +42,20 @@ CC_SERVICE = "Claude Code-credentials"
 USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
 DEFAULT_MODEL = "claude-opus-5-5"
 
+if IS_WIN:                       # Windows consoles default to a legacy codepage (cp932 etc.)
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
 HARD_AT = float(os.environ.get("CSWITCH_HARD_AT", 92))          # move a thread even with a running job past this (96 was too late: T3's usage reading lags)
 SWITCH_AT = float(os.environ.get("CSWITCH_AT", 90))              # 5h used % that triggers a move (10% left)
 TARGET_MAX_5H = float(os.environ.get("CSWITCH_TARGET_MAX", 75))  # only move to an account below this
 WEEKLY_MAX = float(os.environ.get("CSWITCH_WEEKLY_MAX", 95))     # weekly >= this counts as exhausted
 
 
-# ---------- keychain (read-only for Claude logins) ----------
+# ---------- credentials (read-only for Claude logins) ----------
 def kc_get(service):
     r = subprocess.run(["security", "find-generic-password", "-s", service, "-w"],
                        capture_output=True, text=True)
@@ -48,6 +65,20 @@ def kc_get(service):
         return json.loads(r.stdout)
     except json.JSONDecodeError:
         raise RuntimeError(f"keychain item '{service}' is corrupted")
+
+
+def cc_blob(home):
+    """Claude Code's credential blob for a config directory.
+
+    macOS keeps it in the Keychain under CC_SERVICE; Windows and Linux keep it in
+    <config dir>/.credentials.json. Read-only either way.
+    """
+    if IS_MAC:
+        return kc_get(CC_SERVICE) or {}
+    try:
+        return json.loads((Path(home) / ".credentials.json").read_text(encoding="utf-8"))
+    except Exception:
+        return {}
 
 
 def kc_services(prefix):
@@ -64,7 +95,7 @@ def kc_services(prefix):
 # ---------- state / log ----------
 def load_state():
     try:
-        return json.loads(STATE.read_text())
+        return json.loads(STATE.read_text(encoding="utf-8"))
     except Exception:
         return {"accounts": {}}
 
@@ -72,18 +103,18 @@ def load_state():
 def save_state(st):
     APP.mkdir(parents=True, exist_ok=True)
     tmp = STATE.with_suffix(".tmp")
-    tmp.write_text(json.dumps(st, indent=2))
+    tmp.write_text(json.dumps(st, indent=2), encoding="utf-8")
     tmp.replace(STATE)
 
 
 def log(msg):
     try:
         if LOG.stat().st_size > 512_000:          # keep the log small: last ~2000 lines
-            LOG.write_text("\n".join(LOG.read_text().splitlines()[-2000:]) + "\n")
+            LOG.write_text("\n".join(LOG.read_text(encoding="utf-8").splitlines()[-2000:]) + "\n", encoding="utf-8")
     except OSError:
         pass
     line = f"{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}  {msg}"
-    with open(LOG, "a") as f:
+    with open(LOG, "a", encoding="utf-8") as f:
         f.write(line + "\n")
     print(line)
 
@@ -94,9 +125,28 @@ QUIET = {"Claude account switched", "Claude threads moved", "Claude account refr
 def notify(title, msg):
     if title in QUIET:      # routine events go to switch.log only, no popup
         return
-    subprocess.run(["osascript", "-e",
-                    f'display notification {json.dumps(msg)} with title {json.dumps(title)}'],
-                   capture_output=True)
+    try:
+        if IS_WIN:
+            ps = ("Add-Type -AssemblyName System.Windows.Forms; Add-Type -AssemblyName System.Drawing;"
+                  "$n = New-Object System.Windows.Forms.NotifyIcon;"
+                  "$n.Icon = [System.Drawing.SystemIcons]::Information; $n.Visible = $true;"
+                  "$n.ShowBalloonTip(5000, " + json.dumps(title) + ", " + json.dumps(msg) + ", 'Info');"
+                  "Start-Sleep -Seconds 6; $n.Dispose()")
+            subprocess.run(["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps],
+                           capture_output=True, timeout=15)
+        else:
+            subprocess.run(["osascript", "-e",
+                            f'display notification {json.dumps(msg)} with title {json.dumps(title)}'],
+                           capture_output=True)
+    except Exception:
+        pass                     # notifications are best-effort; the log always has the message
+
+
+def open_url(url):
+    if IS_WIN:
+        os.startfile(url)        # noqa: attribute exists on Windows only
+    else:
+        subprocess.run(["open", url])
 
 
 # ---------- http ----------
@@ -134,7 +184,7 @@ def t3_cached_usage(acct, max_age=CACHE_FRESH_S):
     """Usage numbers T3 already fetched for this account's provider (no network call, no rate limit)."""
     for inst in acct.get("t3_instances", []):
         try:
-            d = json.loads((T3_CACHE / f"{inst}.json").read_text())
+            d = json.loads((T3_CACHE / f"{inst}.json").read_text(encoding="utf-8"))
             u = d.get("usageLimits") or {}
             age = time.time() - datetime.fromisoformat(u["checkedAt"].replace("Z", "+00:00")).timestamp()
             if age > max_age or (d.get("auth") or {}).get("status") != "authenticated":
@@ -160,7 +210,7 @@ def claude_usage(acct):
 
 
 def _claude_usage(acct):
-    item = kc_get(acct["service"]) or {}
+    item = cc_blob(acct["home"])
     oauth = item.get("claudeAiOauth")
     if not oauth:
         return {"error": "logged out — run: cswitch login " + acct["name"]}
@@ -189,7 +239,7 @@ def _claude_usage(acct):
 
 def codex_usage():
     try:
-        t = json.loads((HOME / ".codex/auth.json").read_text())["tokens"]
+        t = json.loads((HOME / ".codex/auth.json").read_text(encoding="utf-8"))["tokens"]
         u = http_json("https://chatgpt.com/backend-api/wham/usage", {
             "Authorization": f"Bearer {t['access_token']}", "ChatGPT-Account-Id": t.get("account_id", ""),
             "User-Agent": "codex_cli_rs/0.166.0"})
@@ -207,12 +257,12 @@ def codex_usage():
 
 # ---------- T3 ----------
 def t3_read():
-    return json.loads(T3_SETTINGS.read_text())
+    return json.loads(T3_SETTINGS.read_text(encoding="utf-8"))
 
 
 def t3_write(d):
     tmp = T3_SETTINGS.with_name("settings.json.cswitch.tmp")
-    tmp.write_text(json.dumps(d, indent=2))
+    tmp.write_text(json.dumps(d, indent=2), encoding="utf-8")
     tmp.replace(T3_SETTINGS)
 
 
@@ -242,11 +292,29 @@ def t3_register(name, home, label):
 
 
 # ---------- T3 threads (move existing threads off a full account) ----------
-T3_CLI = HOME / ".t3/bin/t3"
+T3_CLI = HOME / (".t3/bin/t3.cmd" if IS_WIN else ".t3/bin/t3")
 BUSY = {"preparing", "queued", "starting", "running", "waiting"}
 
 
-T3_KC = "claude-switch-t3"   # keychain item holding the 30-day T3 tool token from `cswitch connect`
+T3_KC = "claude-switch-t3"   # macOS keychain item / Windows file holding the 30-day T3 tool token
+T3_TOKEN_FILE = APP / "t3token.json"
+
+
+def t3_token_get():
+    if IS_MAC:
+        return kc_get(T3_KC)
+    try:
+        return json.loads(T3_TOKEN_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def t3_token_set(item):
+    if IS_MAC:
+        subprocess.run(["security", "add-generic-password", "-U", "-a", "cswitch", "-s", T3_KC, "-w", item], check=True)
+    else:
+        APP.mkdir(parents=True, exist_ok=True)
+        T3_TOKEN_FILE.write_text(item, encoding="utf-8")
 
 
 class T3NotConnected(Exception):
@@ -256,11 +324,11 @@ class T3NotConnected(Exception):
 class T3Mcp:
     """Talks to T3's local tool endpoint with the full-access token saved by `cswitch connect`."""
     def __enter__(self):
-        item = kc_get(T3_KC) or {}
+        item = t3_token_get() or {}
         if not item.get("token") or item.get("expires", 0) < time.time() + 60:
             raise T3NotConnected("no valid T3 token — run: cswitch connect")
         self.tok = item["token"]
-        self.origin = json.loads((HOME / ".t3/userdata/server-runtime.json").read_text())["origin"]
+        self.origin = json.loads((HOME / ".t3/userdata/server-runtime.json").read_text(encoding="utf-8"))["origin"]
         self.sid, self.n = None, 0
         try:
             self._rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
@@ -312,25 +380,51 @@ class T3Mcp:
 def threads_with_jobs():
     """Thread IDs that still own a running process (render, build, server...).
     T3 tags every process a thread starts with T3CODE_THREAD_ID; moving such a thread
-    makes T3 stop its old Claude session, which kills those jobs. Apps opened via LaunchServices (own process group, parent
-    launchd) survive a session stop, so they don't count."""
-    out = subprocess.run(["ps", "-axEww", "-o", "pid=,pgid=,ppid=,command="], capture_output=True, text=True).stdout
+    makes T3 stop its old Claude session, which kills those jobs. Apps opened via LaunchServices
+    on macOS (own process group, parent launchd) survive a session stop, so they don't count.
+
+    On Windows this needs psutil to read other processes' environment (`pip install psutil`).
+    Without it, job detection is skipped and threads are moved based on T3's status alone.
+    """
+    if IS_MAC:
+        out = subprocess.run(["ps", "-axEww", "-o", "pid=,pgid=,ppid=,command="], capture_output=True, text=True).stdout
+        busy = {}
+        for line in out.splitlines():
+            if "T3CODE_THREAD_ID=" not in line:
+                continue
+            parts = line.split(None, 3)
+            if len(parts) < 4:
+                continue
+            pid, pgid, ppid, cmd = parts
+            if "--output-format stream-json" in cmd or " t3-claude " in cmd or "codex app-server" in cmd:
+                continue                         # the session process itself, not a job
+            if ppid == "1" and pid == pgid:
+                continue                         # detached (own process group, parent launchd): survives a session stop
+            if "blender_mcp" in cmd or "blender-mcp" in cmd or "mcp-server" in cmd:
+                continue                         # idle MCP servers restart on demand; never a reason to strand a thread
+            tid = cmd.split("T3CODE_THREAD_ID=", 1)[1].split()[0]
+            busy.setdefault(tid, []).append(os.path.basename(cmd.split(" ")[0]))
+        return busy
+    try:
+        import psutil
+    except ImportError:
+        return {}
     busy = {}
-    for line in out.splitlines():
-        if "T3CODE_THREAD_ID=" not in line:
+    for p in psutil.process_iter(["cmdline"]):
+        try:
+            env = p.environ()
+        except Exception:
+            continue                             # access denied (other user/session) or gone
+        tid = env.get("T3CODE_THREAD_ID")
+        if not tid:
             continue
-        parts = line.split(None, 3)
-        if len(parts) < 4:
-            continue
-        pid, pgid, ppid, cmd = parts
+        cl = p.info["cmdline"] or []
+        cmd = " ".join(cl)
         if "--output-format stream-json" in cmd or " t3-claude " in cmd or "codex app-server" in cmd:
-            continue                         # the session process itself, not a job
-        if ppid == "1" and pid == pgid:
-            continue                         # detached (own process group, parent launchd): survives a session stop
+            continue                             # the session process itself, not a job
         if "blender_mcp" in cmd or "blender-mcp" in cmd or "mcp-server" in cmd:
-            continue                         # idle MCP servers restart on demand; never a reason to strand a thread
-        tid = cmd.split("T3CODE_THREAD_ID=", 1)[1].split()[0]
-        busy.setdefault(tid, []).append(os.path.basename(cmd.split(" ")[0]))
+            continue                             # idle MCP servers restart on demand
+        busy.setdefault(tid, []).append(os.path.basename(cl[0]) if cl else "?")
     return busy
 
 
@@ -449,6 +543,8 @@ def print_footer():
 
 
 def find_service_for(acct_uuid, exclude=()):
+    if not IS_MAC:
+        return None
     for svc in [CC_SERVICE] + kc_services(CC_SERVICE + "-"):
         if svc in exclude:
             continue
@@ -465,27 +561,50 @@ def find_service_for(acct_uuid, exclude=()):
     return None
 
 
+def share_from_main_config(name, d):
+    """Share rules/skills/plugins with the main config. Symlinks on macOS, junctions/copies
+    on Windows (symlinks there need Developer Mode)."""
+    for f in ("CLAUDE.md", "settings.json", "skills", "plugins", "scheduled-tasks", "agents", "commands", "projects"):
+        src, dst = HOME / ".claude" / f, d / f
+        if src.exists() and not dst.exists() and not dst.is_symlink():
+            try:
+                dst.symlink_to(src)
+                continue
+            except OSError:
+                pass
+            if IS_WIN and src.is_dir():
+                r = subprocess.run(["cmd", "/c", "mklink", "/J", str(dst), str(src)], capture_output=True)
+                if r.returncode == 0:
+                    continue
+            import shutil
+            if src.is_dir():
+                shutil.copytree(src, dst)
+            else:
+                shutil.copy2(src, dst)
+
+
 def cmd_login(name, email=None):
     st = load_state()
     d = HOME / f".claude-{name}"
     d.mkdir(parents=True, exist_ok=True)
-    for f in ("CLAUDE.md", "settings.json", "skills", "plugins", "scheduled-tasks", "agents", "commands", "projects"):
-        src, dst = HOME / ".claude" / f, d / f
-        if src.exists() and not dst.exists() and not dst.is_symlink():
-            dst.symlink_to(src)
+    share_from_main_config(name, d)
     print("A private browser window will open. Sign in with the account you want to ADD, click Authorize,\n"
           "and if a code appears, paste it here.\n")
-    env = dict(os.environ, CLAUDE_CONFIG_DIR=str(d), BROWSER=str(APP / "open_private.sh"))
+    env = dict(os.environ, CLAUDE_CONFIG_DIR=str(d))
+    if IS_MAC:
+        env["BROWSER"] = str(APP / "open_private.sh")
     if subprocess.run(["claude", "auth", "login", "--claudeai"] + (["--email", email] if email else []), env=env).returncode:
         sys.exit("Login didn't finish.")
-    acct = json.loads((d / ".claude.json").read_text()).get("oauthAccount") or {}
+    acct = json.loads((d / ".claude.json").read_text(encoding="utf-8")).get("oauthAccount") or {}
     for n, a in st["accounts"].items():
         if a["uuid"] == acct.get("accountUuid") and n != name:
             subprocess.run(["claude", "auth", "logout"], env=env, capture_output=True)
             sys.exit(f"\n✗ That was {acct.get('emailAddress')}, which is already '{n}'. Logged it back out, try again with the other account.")
     svc = find_service_for(acct["accountUuid"], exclude=(CC_SERVICE,))
-    if not svc:
+    if IS_MAC and not svc:
         sys.exit("Couldn't find the new login in the keychain.")
+    if not IS_MAC:
+        svc = str(d / ".credentials.json")
     inst = t3_register(name, d, f"Claude {len(st['accounts']) + 1}")
     st["accounts"][name] = {"uuid": acct["accountUuid"], "email": acct.get("emailAddress"),
                             "service": svc, "home": str(d), "t3_instances": [inst]}
@@ -512,7 +631,7 @@ def has_room(r):
 
 
 def warn_token_expiry(st):
-    exp = (kc_get(T3_KC) or {}).get("expires", 0)
+    exp = (t3_token_get() or {}).get("expires", 0)
     left = exp - time.time()
     if 0 < left < 3 * 86400 and time.time() - st.get("last_expiry_note", 0) > 86400:
         notify("cswitch approval expires soon", f"Run: cswitch connect  (expires in {left / 86400:.1f} days)")
@@ -562,7 +681,7 @@ def cmd_auto():
 def cmd_connect():
     """One-time (every 30 days) approval so the 2-minute job may move threads between accounts."""
     import base64, hashlib, secrets, http.server, urllib.parse, threading
-    origin = json.loads((HOME / ".t3/userdata/server-runtime.json").read_text())["origin"]
+    origin = json.loads((HOME / ".t3/userdata/server-runtime.json").read_text(encoding="utf-8"))["origin"]
     port = 8765
     redirect = f"http://127.0.0.1:{port}/cb"
     post = lambda url, data, ctype: json.loads(urllib.request.urlopen(urllib.request.Request(
@@ -594,14 +713,15 @@ def cmd_connect():
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     # sign this browser in to the local T3 first, then open the approval page
     pr = subprocess.run([str(T3_CLI), "auth", "pairing", "create", "--ttl", "10m", "--label", "cswitch connect",
-                         "--base-url", origin, "--json"], capture_output=True, text=True)
+                         "--base-url", origin, "--json"], capture_output=True,
+                        text=True, encoding="utf-8", errors="replace")
     try:
         pair_url = json.loads(pr.stdout).get("pairUrl")
     except Exception:
         pair_url = None
     if pair_url:
-        subprocess.run(["open", pair_url]); time.sleep(5)
-    subprocess.run(["open", f"{origin}/oauth/mcp/authorize?{q}"])
+        open_url(pair_url); time.sleep(5)
+    open_url(f"{origin}/oauth/mcp/authorize?{q}")
     print("Approve 'cswitch' in the browser tab that just opened (choose Full access). Waiting up to 5 min…")
     for _ in range(300):
         if got:
@@ -614,8 +734,7 @@ def cmd_connect():
         "grant_type": "authorization_code", "code": got["code"], "redirect_uri": redirect,
         "client_id": client["client_id"], "code_verifier": verifier, "resource": origin + "/mcp"}).encode(),
         "application/x-www-form-urlencoded")
-    item = json.dumps({"token": tok["access_token"], "expires": time.time() + int(tok.get("expires_in", 0))})
-    subprocess.run(["security", "add-generic-password", "-U", "-a", "cswitch", "-s", T3_KC, "-w", item], check=True)
+    t3_token_set(json.dumps({"token": tok["access_token"], "expires": time.time() + int(tok.get("expires_in", 0))}))
     days = int(tok.get("expires_in", 0)) // 86400
     log(f"connected to T3 (token valid {days} days, scope {tok.get('scope')})")
     with T3Mcp() as t3:
@@ -630,15 +749,42 @@ EVERY = int(os.environ.get("CSWITCH_EVERY", 120))
 def t3_pid():
     """PID of the running T3 app (from its runtime file), or None if T3 is closed."""
     try:
-        pid = int(json.loads(T3_RUNTIME.read_text())["pid"])
-        os.kill(pid, 0)
-        return pid
+        pid = int(json.loads(T3_RUNTIME.read_text(encoding="utf-8"))["pid"])
+        return pid if process_alive(pid) else None
     except Exception:
         return None
 
 
+def process_alive(pid):
+    if IS_WIN:
+        import ctypes
+        k = ctypes.windll.kernel32
+        h = k.OpenProcess(0x1000, False, pid)     # PROCESS_QUERY_LIMITED_INFORMATION
+        if not h:
+            return False
+        code = ctypes.c_ulong()
+        ok = k.GetExitCodeProcess(h, ctypes.byref(code))
+        k.CloseHandle(h)
+        return bool(ok) and code.value == 259     # STILL_ACTIVE
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
 def wait_exit(pid, seconds):
-    """Sleep up to `seconds`; return True as soon as `pid` exits (kqueue event, no polling)."""
+    """Sleep up to `seconds`; return True as soon as `pid` exits."""
+    if IS_WIN:
+        import ctypes
+        k = ctypes.windll.kernel32
+        h = k.OpenProcess(0x00200000, False, pid)  # SYNCHRONIZE
+        if not h:
+            return True
+        try:
+            return k.WaitForSingleObject(h, int(seconds * 1000)) == 0
+        finally:
+            k.CloseHandle(h)
     import select
     kq = select.kqueue()
     try:
@@ -651,18 +797,39 @@ def wait_exit(pid, seconds):
         kq.close()
 
 
-def cmd_watch():
-    """Started by launchd when T3 opens; checks every EVERY s; exits the moment T3 quits."""
-    import fcntl
-    lock = open(os.environ.get("CSWITCH_LOCK", APP / "watch.lock"), "w")
+def _watch_lock():
+    f = open(APP / "watch.lock", "w")
     try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if IS_WIN:
+            import msvcrt
+            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return f
     except OSError:
-        return                       # another watcher is already running
-    if not t3_pid():
+        f.close()
+        return None                  # another watcher is already running
+
+
+def cmd_watch():
+    """Started by launchd (macOS) or the scheduled task (Windows); checks every EVERY s."""
+    lock = _watch_lock()
+    if lock is None:
         return
-    log("watch: T3 open, rotation running")
+    if not t3_pid():
+        if IS_MAC:
+            return                   # launchd restarts us (WatchPaths) when T3 opens
+        log("watch: T3 not open yet, waiting for it")
+    else:
+        log("watch: T3 open, rotation running")
     while True:
+        if t3_pid() is None:
+            if IS_MAC:
+                log("watch: T3 closed, rotation stopped")
+                return
+            time.sleep(30)           # Windows: the task runs at logon, so idle-wait for T3
+            continue
         try:
             cmd_auto()
         except Exception as e:
@@ -670,28 +837,33 @@ def cmd_watch():
         pid = t3_pid()
         if pid is None or wait_exit(pid, EVERY):
             time.sleep(2)            # T3 restarting? give it a moment to write its new runtime file
-            if t3_pid() is None:
-                log("watch: T3 closed, rotation stopped")
-                return
 
 
 LABEL = "com.cswitch.watch"
-PLIST = HOME / f"Library/LaunchAgents/{LABEL}.plist"
 
 
 def cmd_init():
     """Register the Claude account Claude Code is already logged in to as Claude 1."""
     if not T3_SETTINGS.exists():
-        sys.exit("T3 Code hasn't been opened on this Mac yet. Open T3 once, then run: cswitch init")
+        sys.exit("T3 Code hasn't been opened yet. Open T3 once, then run: cswitch init")
     try:
-        acct = json.loads((HOME / ".claude.json").read_text()).get("oauthAccount") or {}
+        acct = json.loads((HOME / ".claude.json").read_text(encoding="utf-8")).get("oauthAccount") or {}
     except Exception:
         acct = {}
-    if not acct.get("accountUuid") or not kc_get(CC_SERVICE):
+    if not acct.get("accountUuid") or not cc_blob(HOME / ".claude"):
         sys.exit("Claude Code isn't logged in yet. Run:  claude auth login   then:  cswitch init")
     st = load_state()
+    # pick up Claude instances that already existed in T3 (e.g. added by hand) and point at
+    # the same config dir, so threads sitting on them also get rotated
+    extra = []
+    for inst, cfg in (t3_read().get("providerInstances") or {}).items():
+        if inst == "claudeAgent" or cfg.get("driver") != "claudeAgent":
+            continue
+        home = ((cfg.get("config") or {}).get("homePath") or HOME / ".claude")
+        if str(home) == str(HOME / ".claude"):
+            extra.append(inst)
     st["accounts"]["main"] = {"uuid": acct["accountUuid"], "email": acct.get("emailAddress"), "service": CC_SERVICE,
-                              "home": str(HOME / ".claude"), "t3_instances": ["claudeAgent"],
+                              "home": str(HOME / ".claude"), "t3_instances": ["claudeAgent"] + extra,
                               **{k: v for k, v in (st["accounts"].get("main") or {}).items() if k in ("last", "was_full")}}
     save_state(st)
     d = t3_read()
@@ -703,10 +875,18 @@ def cmd_init():
 
 
 def cmd_uninstall():
-    subprocess.run(["launchctl", "bootout", f"gui/{os.getuid()}", str(PLIST)], capture_output=True)
-    PLIST.unlink(missing_ok=True)
-    (HOME / ".local/bin/cswitch").unlink(missing_ok=True)
-    subprocess.run(["security", "delete-generic-password", "-s", T3_KC], capture_output=True)
+    if IS_WIN:
+        subprocess.run(["schtasks", "/End", "/TN", "cswitch"], capture_output=True)
+        subprocess.run(["schtasks", "/Delete", "/TN", "cswitch", "/F"], capture_output=True)
+        (APP / "cswitch.cmd").unlink(missing_ok=True)
+        T3_TOKEN_FILE.unlink(missing_ok=True)
+    else:
+        subprocess.run(["launchctl", "bootout", f"gui/{os.getuid()}",
+                        str(HOME / f"Library/LaunchAgents/{LABEL}.plist")], capture_output=True)
+        (HOME / f"Library/LaunchAgents/{LABEL}.plist").unlink(missing_ok=True)
+        (HOME / ".local/bin/cswitch").unlink(missing_ok=True)
+        if IS_MAC:
+            subprocess.run(["security", "delete-generic-password", "-s", T3_KC], capture_output=True)
     print("✓ cswitch stopped and removed. Your Claude logins, T3 providers and threads were not touched.\n"
           f"  To also delete its files:  rm -rf \"{APP}\"")
 
