@@ -23,10 +23,29 @@ That's it.
 
 ---
 
+## Windows
+
+The same rotation works on Windows. Open **PowerShell** and run:
+
+```powershell
+irm https://raw.githubusercontent.com/adi0900/T3-Setup/main/install.ps1 | iex
+```
+
+Differences from the macOS setup:
+
+- Credentials are read from Claude Code's own `.credentials.json` in each account's config directory (no Keychain).
+- The background job runs at logon (Startup entry); it idles while T3 Code is closed.
+- Notifications are balloon tips instead of macOS notifications.
+- Shared rules/skills are copied or junctioned instead of symlinked (no Developer Mode needed).
+- Job detection needs `pip install psutil`; without it, threads are moved based on T3's status alone.
+- Commands are the same: `cswitch status`, `cswitch login acct2`, `cswitch connect`, `cswitch uninstall`.
+
+---
+
 ## Or set it up yourself (about 5 minutes)
 
 ### Before you start, you need
-- **A Mac.**
+- **A Mac.** (Windows: see the [Windows](#windows) section above.)
 - **T3 Code**, installed and opened at least once. Download it from **https://t3.codes**.
 - **Two or more Claude accounts** (for example Pro on two different emails), with the email and password for each.
 
